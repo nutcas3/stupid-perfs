@@ -363,12 +363,70 @@ mod tests {
     fn reports_invalid_program_and_stack_operations() {
         let mut invalid = Machine::<2>::new(&[0xFF]).unwrap();
         assert_eq!(invalid.run(1), Err(Error::InvalidOpcode(0xFF)));
+        assert_eq!(invalid.program_counter(), 0);
 
         let mut underflow = Machine::<2>::new(&[0x02]).unwrap();
         assert_eq!(underflow.run(1), Err(Error::StackUnderflow));
 
         let mut overflow = Machine::<1>::new(&[0x01, 1, 0, 0, 0, 0x01, 2, 0, 0, 0]).unwrap();
         assert_eq!(overflow.run(2), Err(Error::StackOverflow));
+    }
+
+    #[test]
+    fn failed_instructions_leave_pc_and_stack_unchanged() {
+        let mut underflow = Machine::<2>::new(&[0x01, 1, 0, 0, 0, 0x02]).unwrap();
+        assert_eq!(underflow.run(1), Ok(RunStatus::Yielded));
+        let pc = underflow.program_counter();
+        let mut stack = [0; 2];
+        stack[..underflow.stack().len()].copy_from_slice(underflow.stack());
+        assert_eq!(underflow.run(1), Err(Error::StackUnderflow));
+        assert_eq!(underflow.program_counter(), pc);
+        assert_eq!(underflow.stack(), &stack[..1]);
+
+        let mut overflow =
+            Machine::<2>::new(&[0x01, 0xff, 0xff, 0xff, 0x7f, 0x01, 1, 0, 0, 0, 0x02]).unwrap();
+        assert_eq!(overflow.run(2), Ok(RunStatus::Yielded));
+        let pc = overflow.program_counter();
+        let mut stack = [0; 2];
+        stack.copy_from_slice(overflow.stack());
+        assert_eq!(overflow.run(1), Err(Error::ArithmeticOverflow));
+        assert_eq!(overflow.program_counter(), pc);
+        assert_eq!(overflow.stack(), &stack);
+
+        let mut truncated = Machine::<1>::new(&[0x01, 1, 0]).unwrap();
+        assert_eq!(truncated.run(1), Err(Error::TruncatedInstruction));
+        assert_eq!(truncated.program_counter(), 0);
+    }
+
+    #[test]
+    fn restore_rejects_corrupted_state_and_non_boundary_pc() {
+        let program = [0x01, 42, 0, 0, 0, 0x00];
+        let fresh = Machine::<2>::new(&program).unwrap();
+        let mut running = Machine::<2>::new(&program).unwrap();
+        assert_eq!(running.run(1), Ok(RunStatus::Yielded));
+        let mut state = [0u8; STATE_HEADER + 2 * 4 + STATE_CHECKSUM_SIZE];
+        let state_len = running.serialize(&mut state).unwrap();
+
+        let mut corrupted = state;
+        corrupted[STATE_HEADER] ^= 0x80;
+        assert!(matches!(
+            Machine::<2>::restore(&program, &corrupted[..state_len]),
+            Err(Error::InvalidState)
+        ));
+
+        let mut interior_pc = state;
+        write_u32(&mut interior_pc, 8, 2);
+        let checksum_offset = state_len - STATE_CHECKSUM_SIZE;
+        let tag = checksum(&interior_pc[..checksum_offset]);
+        write_u32(&mut interior_pc, checksum_offset, tag);
+        assert!(matches!(
+            Machine::<2>::restore(&program, &interior_pc[..state_len]),
+            Err(Error::InvalidState)
+        ));
+
+        let mut pristine = [0u8; STATE_HEADER + 2 * 4 + STATE_CHECKSUM_SIZE];
+        let state_len = fresh.serialize(&mut pristine).unwrap();
+        assert!(Machine::<2>::restore(&program, &pristine[..state_len]).is_ok());
     }
 
     #[test]
