@@ -5,6 +5,7 @@ const HEADER_SIZE: usize = 6;
 const NODE_SIZE: usize = 34;
 const MAX_KEYS: usize = 3;
 const NONE: u16 = u16::MAX;
+const MAX_TREE_DEPTH: usize = 32;
 
 #[derive(Clone, Copy)]
 struct Node {
@@ -58,7 +59,9 @@ impl<'a> BTreeIndex<'a> {
         {
             return Err(Error::Corrupt);
         }
-        Ok(Self { bytes })
+        let index = Self { bytes };
+        index.validate_tree()?;
+        Ok(index)
     }
 
     pub fn get(&self, key: u32) -> Result<Option<u32>, Error> {
@@ -91,9 +94,7 @@ impl<'a> BTreeIndex<'a> {
     /// Inserts a unique key and its row identifier, splitting full nodes in
     /// place. No heap storage is used.
     pub fn insert(&mut self, key: u32, value: u32) -> Result<(), Error> {
-        if self.get(key)?.is_some() {
-            return Err(Error::DuplicateKey);
-        }
+        self.ensure_insert_available(key)?;
         let root = read_u16(self.bytes, 2);
         if root == NONE {
             let root = self.allocate_node(true)?;
@@ -124,6 +125,194 @@ impl<'a> BTreeIndex<'a> {
 
     pub fn node_count(&self) -> usize {
         read_u16(self.bytes, 4) as usize
+    }
+
+    pub fn entry_count(&self) -> Result<usize, Error> {
+        let mut entries = 0usize;
+        for index in 0..self.node_count() {
+            entries = entries
+                .checked_add(self.read_node(index as u16)?.len)
+                .ok_or(Error::Corrupt)?;
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn ensure_insert_available(&self, key: u32) -> Result<(), Error> {
+        if self.get(key)?.is_some() {
+            return Err(Error::DuplicateKey);
+        }
+        let needed = self.nodes_needed_for_insert(key)?;
+        let available = Self::capacity(self.bytes.len()).saturating_sub(self.node_count());
+        if needed > available {
+            return Err(Error::IndexFull);
+        }
+        Ok(())
+    }
+
+    fn nodes_needed_for_insert(&self, key: u32) -> Result<usize, Error> {
+        let root = read_u16(self.bytes, 2);
+        if root == NONE {
+            return Ok(1);
+        }
+
+        let root_node = self.read_node(root)?;
+        let mut needed = 0;
+        let mut current;
+        if root_node.len == MAX_KEYS {
+            needed += 2;
+            let Some(child) = split_path_child(&root_node, key) else {
+                return Ok(needed);
+            };
+            current = child;
+        } else if root_node.leaf {
+            return Ok(needed);
+        } else {
+            let child_index = root_node.children[child_position(&root_node, key)];
+            let child = self.read_node(child_index)?;
+            if child.len == MAX_KEYS {
+                needed += 1;
+                let Some(next) = split_path_child(&child, key) else {
+                    return Ok(needed);
+                };
+                current = next;
+            } else {
+                current = child_index;
+            }
+        }
+
+        loop {
+            let node = self.read_node(current)?;
+            if node.leaf {
+                return Ok(needed);
+            }
+            let child_index = node.children[child_position(&node, key)];
+            let child = self.read_node(child_index)?;
+            if child.len == MAX_KEYS {
+                needed += 1;
+                let Some(next) = split_path_child(&child, key) else {
+                    return Ok(needed);
+                };
+                current = next;
+            } else {
+                current = child_index;
+            }
+        }
+    }
+
+    fn validate_tree(&self) -> Result<(), Error> {
+        let root = read_u16(self.bytes, 2);
+        let node_count = self.node_count();
+        if root == NONE {
+            return if node_count == 0 {
+                Ok(())
+            } else {
+                Err(Error::Corrupt)
+            };
+        }
+
+        for index in 0..node_count {
+            let node = self.read_node(index as u16)?;
+            if node.len == 0
+                || node.keys[..node.len]
+                    .windows(2)
+                    .any(|pair| pair[0] >= pair[1])
+            {
+                return Err(Error::Corrupt);
+            }
+            if node.leaf {
+                if node.children.iter().any(|child| *child != NONE) {
+                    return Err(Error::Corrupt);
+                }
+            } else if node.children[..=node.len].contains(&NONE)
+                || node.children[node.len + 1..]
+                    .iter()
+                    .any(|child| *child != NONE)
+                || node.children[..=node.len]
+                    .iter()
+                    .any(|child| *child as usize >= node_count)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        for candidate in 0..node_count {
+            let mut incoming = 0;
+            for parent_index in 0..node_count {
+                let parent = self.read_node(parent_index as u16)?;
+                if !parent.leaf {
+                    incoming += parent.children[..=parent.len]
+                        .iter()
+                        .filter(|child| **child as usize == candidate)
+                        .count();
+                }
+            }
+            let expected_incoming = usize::from(candidate != root as usize);
+            if incoming != expected_incoming {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        let mut visited = 0;
+        let mut leaf_depth = None;
+        self.validate_subtree(root, None, None, 0, &mut visited, &mut leaf_depth)?;
+        if visited != node_count {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    fn validate_subtree(
+        &self,
+        index: u16,
+        lower: Option<u32>,
+        upper: Option<u32>,
+        depth: usize,
+        visited: &mut usize,
+        leaf_depth: &mut Option<usize>,
+    ) -> Result<(), Error> {
+        if depth >= MAX_TREE_DEPTH {
+            return Err(Error::Corrupt);
+        }
+        *visited = visited.checked_add(1).ok_or(Error::Corrupt)?;
+        if *visited > self.node_count() {
+            return Err(Error::Corrupt);
+        }
+        let node = self.read_node(index)?;
+        for key in &node.keys[..node.len] {
+            if lower.is_some_and(|bound| *key <= bound) || upper.is_some_and(|bound| *key >= bound)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        if node.leaf {
+            if leaf_depth.is_some_and(|known| known != depth) {
+                return Err(Error::Corrupt);
+            }
+            *leaf_depth = Some(depth);
+            return Ok(());
+        }
+
+        for position in 0..=node.len {
+            let child_lower = if position == 0 {
+                lower
+            } else {
+                Some(node.keys[position - 1])
+            };
+            let child_upper = if position == node.len {
+                upper
+            } else {
+                Some(node.keys[position])
+            };
+            self.validate_subtree(
+                node.children[position],
+                child_lower,
+                child_upper,
+                depth + 1,
+                visited,
+                leaf_depth,
+            )?;
+        }
+        Ok(())
     }
 
     fn insert_nonfull(
@@ -277,7 +466,7 @@ impl<'a> BTreeIndex<'a> {
         (size - HEADER_SIZE) / NODE_SIZE
     }
 
-    fn check_capacity(size: usize) -> Result<(), Error> {
+    pub(super) fn check_capacity(size: usize) -> Result<(), Error> {
         if size < HEADER_SIZE + NODE_SIZE {
             return Err(Error::ArenaTooSmall);
         }
@@ -286,6 +475,29 @@ impl<'a> BTreeIndex<'a> {
         }
         Ok(())
     }
+}
+
+fn child_position(node: &Node, key: u32) -> usize {
+    let mut position = 0;
+    while position < node.len && key > node.keys[position] {
+        position += 1;
+    }
+    position
+}
+
+fn split_path_child(node: &Node, key: u32) -> Option<u16> {
+    if node.leaf {
+        return None;
+    }
+    let median = node.keys[1];
+    let child_position = if key < median {
+        if key < node.keys[0] { 0 } else { 1 }
+    } else if key < node.keys[2] {
+        2
+    } else {
+        3
+    };
+    Some(node.children[child_position])
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
@@ -341,7 +553,60 @@ mod tests {
         index.insert(1, 10).unwrap();
         index.insert(2, 20).unwrap();
         index.insert(3, 30).unwrap();
+        let nodes_before = index.node_count();
         assert_eq!(index.insert(4, 40), Err(Error::IndexFull));
+        assert_eq!(index.node_count(), nodes_before);
         assert_eq!(index.get(3).unwrap(), Some(30));
+    }
+
+    #[test]
+    fn split_preflight_preserves_tree_when_a_deep_insert_wont_fit() {
+        const NODES: usize = 8;
+        let mut arena = [0u8; HEADER_SIZE + NODE_SIZE * NODES];
+        let mut index = BTreeIndex::format(&mut arena).unwrap();
+        let mut inserted = 0;
+
+        for key in 0..100u32 {
+            let nodes_before = index.node_count();
+            match index.insert(key, key + 1000) {
+                Ok(()) => inserted += 1,
+                Err(Error::IndexFull) => {
+                    assert_eq!(index.node_count(), nodes_before);
+                    for existing in 0..inserted {
+                        assert_eq!(index.get(existing).unwrap(), Some(existing + 1000));
+                    }
+                    return;
+                }
+                Err(error) => panic!("unexpected insert error: {error:?}"),
+            }
+        }
+        panic!("expected the bounded index to fill");
+    }
+
+    #[test]
+    fn open_rejects_invalid_node_ordering_and_child_links() {
+        let mut arena = [0u8; 512];
+        {
+            let mut index = BTreeIndex::format(&mut arena).unwrap();
+            for (key, value) in [(10, 100), (20, 200), (30, 300), (40, 400)] {
+                index.insert(key, value).unwrap();
+            }
+        }
+        let root = read_u16(&arena, 2) as usize;
+        let root_base = HEADER_SIZE + root * NODE_SIZE;
+
+        let mut bad_order = arena;
+        write_u32(&mut bad_order, root_base + 2, 5);
+        assert!(matches!(
+            BTreeIndex::open(&mut bad_order),
+            Err(Error::Corrupt)
+        ));
+
+        let mut bad_child = arena;
+        write_u16(&mut bad_child, root_base + 26, NONE);
+        assert!(matches!(
+            BTreeIndex::open(&mut bad_child),
+            Err(Error::Corrupt)
+        ));
     }
 }
