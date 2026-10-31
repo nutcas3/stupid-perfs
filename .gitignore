@@ -1,0 +1,6 @@
+# Rust build artifacts
+**/target/
+**/*.rs.bk
+
+# These projects are libraries; Cargo.lock is generated locally.
+**/Cargo.lock
