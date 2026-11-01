@@ -117,6 +117,22 @@ pub struct Connection<State> {
     _state: PhantomData<State>,
 }
 
+/// A failed close returns the still-established connection so callers can
+/// accept an outstanding response or retry with a larger output buffer.
+pub struct CloseError {
+    pub connection: Connection<Established>,
+    pub error: Error,
+}
+
+impl core::fmt::Debug for CloseError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("CloseError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Connection<Disconnected> {
     pub const fn new() -> Self {
         Self {
@@ -189,8 +205,22 @@ impl Connection<Established> {
         Ok(packet)
     }
 
-    pub fn close(self, output: &mut [u8]) -> Result<(Connection<Closed>, usize), Error> {
-        let written = encode_frame(FrameKind::Close, self.next_sequence, &[], output)?;
+    pub fn close(self, output: &mut [u8]) -> Result<(Connection<Closed>, usize), CloseError> {
+        if self.pending_sequence.is_some() {
+            return Err(CloseError {
+                connection: self,
+                error: Error::RequestPending,
+            });
+        }
+        let written = match encode_frame(FrameKind::Close, self.next_sequence, &[], output) {
+            Ok(written) => written,
+            Err(error) => {
+                return Err(CloseError {
+                    connection: self,
+                    error,
+                });
+            }
+        };
         Ok((
             Connection {
                 next_sequence: self.next_sequence,
@@ -228,6 +258,12 @@ mod tests {
             assert_eq!(request.payload, b"ping");
             request.sequence
         };
+        let close_error = match established.close(&mut client_frame) {
+            Err(error) => error,
+            Ok(_) => panic!("closing with an outstanding request must fail"),
+        };
+        assert_eq!(close_error.error, Error::RequestPending);
+        let mut established = close_error.connection;
         assert_eq!(
             established.request(b"again", &mut client_frame),
             Err(Error::RequestPending)
@@ -247,7 +283,12 @@ mod tests {
                 .payload,
             b"pong"
         );
-        let (_, len) = established.close(&mut client_frame).unwrap();
+        let close_error = match established.close(&mut []) {
+            Err(error) => error,
+            Ok(_) => panic!("an empty output buffer must fail"),
+        };
+        assert_eq!(close_error.error, Error::BufferTooSmall);
+        let (_, len) = close_error.connection.close(&mut client_frame).unwrap();
         assert_eq!(
             decode_frame(&client_frame[..len]).unwrap().kind,
             FrameKind::Close
