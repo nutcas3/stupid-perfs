@@ -1,9 +1,17 @@
 #![no_std]
 
 //! A fixed-capacity SPSC queue and small fixed-point DSP primitive.
+//!
+//! The queue requires native pointer-width atomics on its target. Its
+//! operations do not wait on a lock, but latency and atomic implementation
+//! details are target-dependent; this crate makes no hard real-time timing
+//! guarantee without measurements on the deployment hardware.
 
 #[cfg(test)]
 extern crate std;
+
+#[cfg(not(target_has_atomic = "ptr"))]
+compile_error!("realtime-micro-dsp requires target support for pointer-width atomics");
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -125,6 +133,44 @@ mod tests {
         assert_eq!(consumer.try_pop(), Some(20));
         assert_eq!(consumer.try_pop(), Some(30));
         assert_eq!(consumer.try_pop(), None);
+    }
+
+    #[test]
+    fn producer_and_consumer_preserve_order_concurrently() {
+        const ITEMS: usize = 100_000;
+        let mut ring = RingBuffer::<usize, 64>::new();
+        let (mut producer, mut consumer) = ring.split();
+
+        std::thread::scope(|scope| {
+            let producer_thread = scope.spawn(move || {
+                for value in 0..ITEMS {
+                    let mut pending = value;
+                    loop {
+                        match producer.try_push(pending) {
+                            Ok(()) => break,
+                            Err(returned) => {
+                                pending = returned;
+                                std::thread::yield_now();
+                            }
+                        }
+                    }
+                }
+            });
+            let consumer_thread = scope.spawn(move || {
+                for expected in 0..ITEMS {
+                    loop {
+                        if let Some(value) = consumer.try_pop() {
+                            assert_eq!(value, expected);
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            producer_thread.join().unwrap();
+            consumer_thread.join().unwrap();
+        });
     }
 
     #[test]
